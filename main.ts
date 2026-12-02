@@ -1,9 +1,10 @@
 import { readdirSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-// Nonogram solver: exact line solving by automaton DP, probing, and
-// deterministic backtracking search. Work is budgeted by operation counts,
-// never by the clock, so two runs write identical bytes.
+// Nonogram solver: exact line solving by automaton DP, belief propagation
+// over the row/column factor graph guiding an exact backtracking search,
+// with probing and local search as fallback. Work is budgeted by operation
+// counts, never by the clock, so two runs write identical bytes.
 
 const UNKNOWN = 0;
 const FILLED = 1;
@@ -850,6 +851,169 @@ function solveComponent(grid, W, H, rowSolvers, colSolvers, budget, cells, seedR
   return null;
 }
 
+// Weighted line solver for belief propagation: given per-cell log-odds
+// weights coming from the perpendicular factor, posterior() returns this
+// line's log-odds contribution for every cell (its own message).
+function makeWeighted(clue) {
+  const k = clue.length;
+  let maxBlock = 0;
+  for (const b of clue) if (b > maxBlock) maxBlock = b;
+  const stride = maxBlock + 1;
+  const stateCount = (k + 1) * stride;
+  const transE = new Int32Array(stateCount).fill(-1);
+  const transF = new Int32Array(stateCount).fill(-1);
+  const accept = new Uint8Array(stateCount);
+  for (let j = 0; j <= k; j++) {
+    for (let r = 0; r <= maxBlock; r++) {
+      const s = j * stride + r;
+      if (r === 0) transE[s] = s;
+      else if (j < k && r === clue[j]) transE[s] = (j + 1) * stride;
+      if (j < k && r < clue[j]) transF[s] = j * stride + r + 1;
+      if (j === k ? r === 0 : j === k - 1 && r === clue[j]) accept[s] = 1;
+    }
+  }
+  let fwd = null;
+  let bwd = null;
+  function posterior(fixed, logOddsIn) {
+    const n = fixed.length;
+    const need = (n + 1) * stateCount;
+    if (!fwd || fwd.length < need) {
+      fwd = new Float64Array(need);
+      bwd = new Float64Array(need);
+    } else {
+      fwd.fill(0, 0, need);
+      bwd.fill(0, 0, need);
+    }
+    fwd[0] = 1;
+    for (let i = 0; i < n; i++) {
+      const wF = fixed[i] === EMPTY ? 0 : Math.exp(Math.min(30, Math.max(-30, logOddsIn[i])));
+      const wE = fixed[i] === FILLED ? 0 : 1;
+      const base = i * stateCount;
+      const nb = base + stateCount;
+      let sum = 0;
+      for (let s = 0; s < stateCount; s++) {
+        const v = fwd[base + s];
+        if (!v) continue;
+        const te = transE[s];
+        if (te >= 0) { fwd[nb + te] += v * wE; sum += v * wE; }
+        const tf = transF[s];
+        if (tf >= 0) { fwd[nb + tf] += v * wF; sum += v * wF; }
+      }
+      if (sum > 0) for (let s = 0; s < stateCount; s++) fwd[nb + s] /= sum;
+    }
+    for (let s = 0; s < stateCount; s++) if (accept[s]) bwd[n * stateCount + s] = 1;
+    for (let i = n - 1; i >= 0; i--) {
+      const wF = fixed[i] === EMPTY ? 0 : Math.exp(Math.min(30, Math.max(-30, logOddsIn[i])));
+      const wE = fixed[i] === FILLED ? 0 : 1;
+      const base = i * stateCount;
+      const nb = base + stateCount;
+      let sum = 0;
+      for (let s = 0; s < stateCount; s++) {
+        let v = 0;
+        const te = transE[s];
+        if (te >= 0) v += wE * bwd[nb + te];
+        const tf = transF[s];
+        if (tf >= 0) v += wF * bwd[nb + tf];
+        bwd[base + s] = v;
+        sum += v;
+      }
+      if (sum > 0) for (let s = 0; s < stateCount; s++) bwd[base + s] /= sum;
+    }
+    const out = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      const base = i * stateCount;
+      const nb = base + stateCount;
+      let wf = 0;
+      let we = 0;
+      for (let s = 0; s < stateCount; s++) {
+        const fv = fwd[base + s];
+        if (!fv) continue;
+        const tf = transF[s];
+        if (tf >= 0) wf += fv * bwd[nb + tf];
+        const te = transE[s];
+        if (te >= 0) we += fv * bwd[nb + te];
+      }
+      out[i] = Math.log(Math.max(1e-12, wf) / Math.max(1e-12, we));
+    }
+    return out;
+  }
+  return { posterior };
+}
+
+// Belief propagation over the row/column factor graph. Returns per-cell
+// beliefs (summed row+column log-odds messages) for the current grid.
+// Deterministic: fixed iteration count cap, damped updates, no clock.
+function bpBeliefs(W, H, rowClues, colClues, grid, maxIters, damp = 0.5) {
+  const rowW = rowClues.map(makeWeighted);
+  const colW = colClues.map(makeWeighted);
+  const msgR = new Float64Array(W * H);
+  const msgC = new Float64Array(W * H);
+  const fixedLine = new Int8Array(Math.max(W, H));
+  const inLine = new Float64Array(Math.max(W, H));
+  for (let it = 0; it < maxIters; it++) {
+    let maxDelta = 0;
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) { fixedLine[x] = grid[y * W + x]; inLine[x] = msgC[y * W + x]; }
+      const post = rowW[y].posterior(fixedLine.subarray(0, W), inLine.subarray(0, W));
+      for (let x = 0; x < W; x++) {
+        const i = y * W + x;
+        const nv = msgR[i] * (1 - damp) + post[x] * damp;
+        const d = Math.abs(nv - msgR[i]);
+        if (d > maxDelta) maxDelta = d;
+        msgR[i] = nv;
+      }
+    }
+    for (let x = 0; x < W; x++) {
+      for (let y = 0; y < H; y++) { fixedLine[y] = grid[y * W + x]; inLine[y] = msgR[y * W + x]; }
+      const post = colW[x].posterior(fixedLine.subarray(0, H), inLine.subarray(0, H));
+      for (let y = 0; y < H; y++) {
+        const i = y * W + x;
+        const nv = msgC[i] * (1 - damp) + post[y] * damp;
+        const d = Math.abs(nv - msgC[i]);
+        if (d > maxDelta) maxDelta = d;
+        msgC[i] = nv;
+      }
+    }
+    if (maxDelta < 0.01) break;
+  }
+  const belief = new Float64Array(W * H);
+  for (let i = 0; i < W * H; i++) belief[i] = msgR[i] + msgC[i];
+  return belief;
+}
+
+// Exact search guided by BP beliefs: branch on the unknown cell with the
+// strongest belief, try its believed value first, propagate exactly.
+// Backtracking corrects the cells BP got wrong.
+function guidedSearch(grid, W, H, rowSolvers, colSolvers, budget, belief, seedRow, seedCol) {
+  if (budget.nodes >= budget.nodeLimit) return null;
+  budget.nodes++;
+  const seeds = seedRow < 0 ? [undefined, undefined] : [[seedRow], [seedCol]];
+  if (!propagate(grid, W, H, rowSolvers, colSolvers, budget, seeds[0], seeds[1])) return null;
+  if (countUnknown(grid) === 0) return grid;
+  let cell = -1;
+  let best = -1;
+  for (let i = 0; i < grid.length; i++) {
+    if (grid[i] !== UNKNOWN) continue;
+    const s = Math.abs(belief[i]);
+    if (s > best) { best = s; cell = i; }
+  }
+  const v = belief[cell] >= 0 ? FILLED : EMPTY;
+  const cy = (cell / W) | 0;
+  const cx = cell % W;
+  for (const val of [v, -v]) {
+    const next = Int8Array.from(grid);
+    next[cell] = val;
+    const found = guidedSearch(next, W, H, rowSolvers, colSolvers, budget, belief, cy, cx);
+    if (found) return found;
+    if (budget.nodes >= budget.nodeLimit) return null;
+  }
+  return null;
+}
+
+// Shared deterministic work budget across the whole set: search nodes are
+// counted, never timed, so both executions spend identically.
+const totalWork = { nodes: 0, nodeCap: 900000 };
+
 function solvePuzzle(W, H, rowClues, colClues) {
   const side = Math.max(W, H);
   const budget = {
@@ -863,26 +1027,68 @@ function solvePuzzle(W, H, rowClues, colClues) {
   const colSolvers = colClues.map(makeLineSolver);
   let grid = new Int8Array(W * H);
   let ok = propagate(grid, W, H, rowSolvers, colSolvers, budget);
-  if (ok) {
-    let before = countUnknown(grid);
-    while (before > 0 && budget.probes < budget.probeLimit) {
-      if (!probe(grid, W, H, rowSolvers, colSolvers, budget)) { ok = false; break; }
-      const after = countUnknown(grid);
-      if (after === before) break;
-      before = after;
-    }
-  }
   if (ok && countUnknown(grid) > 0) {
-    const flipBudget = side <= 30 ? 400 : side <= 50 ? 300 : 0;
-    const ls = flipBudget > 0 ? localSearch(grid, W, H, rowSolvers, colSolvers, flipBudget) : { solved: null, best: null, bestCost: Infinity };
-    if (ls.solved) {
-      grid = ls.solved;
+    // Primary path: BP beliefs guide an exact backtracking search. On
+    // near-random grids line solving alone determines almost nothing, but
+    // BP beliefs point at the planted solution strongly enough that the
+    // guided search finishes in a few hundred nodes on most instances.
+    const belief = bpBeliefs(W, H, rowClues, colClues, grid, 40);
+    const sizeLimit = side <= 30 ? 60000 : side <= 50 ? 250000 : 600000;
+    const guidedBudget = {
+      lines: 0,
+      probes: 0,
+      nodes: 0,
+      probeLimit: 0,
+      nodeLimit: Math.max(0, Math.min(sizeLimit, totalWork.nodeCap - totalWork.nodes)),
+    };
+    const solved = guidedSearch(Int8Array.from(grid), W, H, rowSolvers, colSolvers, guidedBudget, belief, -1, -1);
+    totalWork.nodes += guidedBudget.nodes;
+    if (solved) {
+      grid = solved;
+    } else if (totalWork.nodes < totalWork.nodeCap) {
+      // Second guided attempt with differently damped beliefs: BP can
+      // settle into a misleading fixed point on some draws, and a second
+      // belief set often guides the search past it.
+      const belief2 = bpBeliefs(W, H, rowClues, colClues, grid, 60, 0.3);
+      const guidedBudget2 = {
+        lines: 0,
+        probes: 0,
+        nodes: 0,
+        probeLimit: 0,
+        nodeLimit: Math.max(0, Math.min(sizeLimit, totalWork.nodeCap - totalWork.nodes)),
+      };
+      const solved2 = guidedSearch(Int8Array.from(grid), W, H, rowSolvers, colSolvers, guidedBudget2, belief2, -1, -1);
+      totalWork.nodes += guidedBudget2.nodes;
+      if (solved2) grid = solved2;
+      else runFallback();
     } else {
-      for (const cells of components(grid, W, H)) {
-        const solved = solveComponent(grid, W, H, rowSolvers, colSolvers, budget, cells, -1, -1, 0, ls.best);
-        if (!solved) { ok = false; break; }
-        grid = solved;
+      runFallback();
+    }
+    function runFallback() {
+      // Fallback: probing, local search and component search, bounded by
+      // whatever deterministic work budget remains.
+      budget.nodeLimit = Math.max(0, Math.min(budget.nodeLimit, totalWork.nodeCap - totalWork.nodes));
+      let before = countUnknown(grid);
+      while (before > 0 && budget.probes < budget.probeLimit) {
+        if (!probe(grid, W, H, rowSolvers, colSolvers, budget)) { ok = false; break; }
+        const after = countUnknown(grid);
+        if (after === before) break;
+        before = after;
       }
+      if (ok && countUnknown(grid) > 0) {
+        const flipBudget = side <= 30 ? 400 : side <= 50 ? 300 : 0;
+        const ls = flipBudget > 0 ? localSearch(grid, W, H, rowSolvers, colSolvers, flipBudget) : { solved: null, best: null, bestCost: Infinity };
+        if (ls.solved) {
+          grid = ls.solved;
+        } else {
+          for (const cells of components(grid, W, H)) {
+            const solvedComp = solveComponent(grid, W, H, rowSolvers, colSolvers, budget, cells, -1, -1, 0, ls.best);
+            if (!solvedComp) { ok = false; break; }
+            grid = solvedComp;
+          }
+        }
+      }
+      totalWork.nodes += budget.nodes;
     }
   }
   const found = ok && countUnknown(grid) === 0 ? grid : null;
